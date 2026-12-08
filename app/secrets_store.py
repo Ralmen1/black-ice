@@ -10,6 +10,10 @@ from pathlib import Path
 from cryptography.fernet import Fernet, InvalidToken
 
 
+class SecretsStoreError(RuntimeError):
+    """Raised when encrypted secrets cannot be decrypted (wrong master key or corrupted file)."""
+
+
 class EncryptedSecretsStore:
     """Application-level encrypted key-value store for API keys and tokens, isolated from SQLite."""
 
@@ -64,11 +68,14 @@ class EncryptedSecretsStore:
         try:
             decrypted = self._fernet.decrypt(blob)
             parsed = json.loads(decrypted.decode("utf-8"))
-            if isinstance(parsed, dict):
-                return {str(k): str(v) for k, v in parsed.items()}
-        except (InvalidToken, ValueError, OSError):
-            return {}
-        return {}
+        except (InvalidToken, ValueError) as exc:
+            raise SecretsStoreError(
+                f"Failed to decrypt '{self.secrets_file}': invalid BLACK_ICE_MASTER_KEY or corrupted file. "
+                "Refusing to start or overwrite existing secrets."
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise SecretsStoreError(f"Corrupted secrets payload in '{self.secrets_file}'.")
+        return {str(k): str(v) for k, v in parsed.items()}
 
     def _save_unlocked(self) -> None:
         payload = json.dumps(self._cache, ensure_ascii=False, sort_keys=True).encode("utf-8")

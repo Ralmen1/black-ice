@@ -551,15 +551,18 @@ class Orchestrator:
             return {"processed": len(log_ids), "l2_verdict": l2_p.get("verdict")}
 
         # 900s (15 min) per-(node_id, service) deduplication cooldown in live modes
+        # Cooldown is recorded ONLY after L3 succeeds, and never suppresses retries of an earlier failed attempt
+        ckey: tuple[str, str] | None = None
+        is_retry_batch = any(int(l.get("attempts") or 0) > 0 for l in logs)
         if self.get_mode() != "simulator" and raw_logs:
             ckey = (str(raw_logs[0]["node_id"]), str(raw_logs[0]["service"]))
-            now_ts = time.monotonic()
-            last_ts = self._l3_cooldown.get(ckey, 0.0)
-            if (now_ts - last_ts) < 900.0:
-                self.db.mark_logs_processed(log_ids, stage="cooldown")
-                self._log_internal("INFO", f"[COOLDOWN 900s] Повторный сигнал по {ckey[0]}/{ckey[1]} подавлен без спама в чат и L3.")
-                return {"processed": len(log_ids), "l3": "cooldown"}
-            self._l3_cooldown[ckey] = now_ts
+            if not is_retry_batch:
+                now_ts = time.monotonic()
+                last_ts = self._l3_cooldown.get(ckey, 0.0)
+                if last_ts > 0.0 and (now_ts - last_ts) < 900.0:
+                    self.db.mark_logs_processed(log_ids, stage="cooldown")
+                    self._log_internal("INFO", f"[COOLDOWN 900s] Повторный сигнал по {ckey[0]}/{ckey[1]} подавлен без спама в чат и L3.")
+                    return {"processed": len(log_ids), "l3": "cooldown"}
 
         self.db.update_logs_stage(log_ids, stage="l2_done")
 
@@ -642,6 +645,8 @@ class Orchestrator:
 
         plan = l3_p.get("plan")
         if not plan or not plan.get("commands"):
+            if ckey is not None:
+                self._l3_cooldown[ckey] = time.monotonic()
             self.db.mark_logs_processed(log_ids, stage="done")
             l3_text = l3_p.get("message", "Диагностика завершена.")
             m = self.db.add_message("group", "L3", l3_text, recipient="group")
@@ -655,6 +660,8 @@ class Orchestrator:
                 log_ids, stage="overseer_retry", error="Overseer unavailable", base_backoff_sec=self._retry_backoff_sec
             )
             return {"processed": 0, **review_res}
+        if ckey is not None:
+            self._l3_cooldown[ckey] = time.monotonic()
         self.db.mark_logs_processed(log_ids, stage="done")
         return {"processed": len(log_ids), **review_res}
 

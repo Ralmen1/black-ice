@@ -14,6 +14,7 @@ from app.executor import ActionExecutor, build_diagnostic_argv, is_safe_readonly
 from app.llm_router import LLMResult
 from app.main import create_app
 from app.orchestrator import Orchestrator
+from app.secrets_store import EncryptedSecretsStore, SecretsStoreError
 from collectors.local_collector import LocalCollector
 from config import Settings
 
@@ -318,3 +319,75 @@ def test_nodes_crud_and_model_switch(tmp_path: Path) -> None:
     dl = client.delete("/api/nodes/web-01")
     assert dl.status_code == 200
     assert not any(n["node_id"] == "web-01" for n in dl.json()["nodes"])
+
+
+def test_l3_failure_retry_not_suppressed_by_cooldown(tmp_path: Path) -> None:
+    cfg = _make_settings(tmp_path, mode="shadow", openrouter_api_key="sk-or-test-123456")
+    db = BlackIceDB(cfg.db_path)
+    orch = Orchestrator(db, cfg)
+    orch._retry_backoff_sec = 0
+
+    l3_state = {"fail": True, "calls": 0}
+
+    def _llm(aid: str, parsed: dict[str, Any]) -> LLMResult:
+        return LLMResult(
+            agent_id=aid,
+            model="test/mock",
+            raw_text="{}",
+            parsed=parsed,
+            prompt_tokens=10,
+            completion_tokens=10,
+        )
+
+    def fake_invoke(agent_id: str, user_payload: dict[str, Any], channel_for_history: str = "group") -> LLMResult | None:
+        if agent_id == "L1":
+            return _llm("L1", {"action": "escalate", "to": "L2", "severity": "high", "summary": "API down"})
+        if agent_id == "L2":
+            return _llm("L2", {"verdict": "escalate_l3", "message": "Escalate", "root_cause": "crash"})
+        if agent_id == "L3":
+            l3_state["calls"] += 1
+            if l3_state["fail"]:
+                return None
+            return _llm("L3", {"message": "Fixed after retry", "read_tools": []})
+        return None
+
+    orch._invoke_agent = fake_invoke  # type: ignore[method-assign]
+
+    # 1) First attempt fails at L3 -> queued for retry, cooldown NOT armed
+    orch.ingest_logs("local-server", [{"service": "api", "level": "ERROR", "line": "CRITICAL api crash"}])
+    r1 = asyncio.run(orch.process_pending_logs())
+    assert r1["halted"] == "l3_retry"
+    assert l3_state["calls"] == 1
+    assert len(db.fetch_unprocessed_logs(limit=10)) == 1
+
+    # 2) L3 recovers -> retry is NOT dropped by 15-min cooldown and actually invokes L3
+    l3_state["fail"] = False
+    r2 = asyncio.run(orch.process_pending_logs())
+    assert r2["processed"] == 1
+    assert r2["l3"] == "chat_only"
+    assert l3_state["calls"] == 2
+    assert db.fetch_unprocessed_logs(limit=10) == []
+
+    # 3) A brand-new duplicate incident for the same (node, service) IS deduplicated by cooldown
+    orch.ingest_logs("local-server", [{"service": "api", "level": "ERROR", "line": "CRITICAL api crash again"}])
+    r3 = asyncio.run(orch.process_pending_logs())
+    assert r3["l3"] == "cooldown"
+    assert l3_state["calls"] == 2
+    db.close()
+
+
+def test_wrong_master_key_fails_closed_without_overwriting_secrets(tmp_path: Path) -> None:
+    sf = tmp_path / "secrets.enc"
+    store_ok = EncryptedSecretsStore(sf, master_key="correct-master-key")
+    store_ok.set("openrouter_api_key", "sk-or-v1-keep-me-safe")
+    original_bytes = sf.read_bytes()
+
+    # Opening with wrong master key must raise SecretsStoreError and NOT overwrite secrets.enc
+    with pytest.raises(SecretsStoreError):
+        EncryptedSecretsStore(sf, master_key="wrong-master-key")
+
+    assert sf.read_bytes() == original_bytes
+
+    # Re-opening with the correct key recovers the intact secret
+    store_recovered = EncryptedSecretsStore(sf, master_key="correct-master-key")
+    assert store_recovered.get("openrouter_api_key") == "sk-or-v1-keep-me-safe"

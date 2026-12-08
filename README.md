@@ -42,11 +42,14 @@ Logs & Metrics (POST /api/v1/ingest + local collector)
 
 ```bash
 cp .env.example .env
+# Set a strong admin password in .env (required by docker-compose.yml):
+# BLACK_ICE_ADMIN_PASSWORD=your-strong-password
 cp nodes.example.json nodes.json
 docker compose up -d --build
 ```
 
-Open `http://localhost:8787`, click the **Settings** gear icon, and paste your OpenRouter API key.
+By default Docker Compose binds the UI to `127.0.0.1:8787` (set `BLACK_ICE_BIND=0.0.0.0` in `.env` only behind a reverse proxy or firewall).
+Open `http://127.0.0.1:8787`, sign in with your password, click the **Settings** gear icon, and paste your OpenRouter API key.
 
 ### Option 2: Python 3.11+
 
