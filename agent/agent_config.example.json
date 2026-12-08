@@ -1,0 +1,16 @@
+{
+  "server_url": "http://YOUR_BLACK_ICE_HOST:8787",
+  "ingest_token": "PASTE_INGEST_TOKEN_FROM_SETTINGS",
+  "node_id": "web-01",
+  "interval_sec": 15,
+  "services": [
+    "nginx",
+    "docker",
+    "postgresql"
+  ],
+  "log_files": {
+    "nginx-error": "/var/log/nginx/error.log",
+    "auth": "/var/log/auth.log",
+    "fail2ban": "/var/log/fail2ban.log"
+  }
+}

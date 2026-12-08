@@ -1,0 +1,12 @@
+{
+  "nodes": [
+    {
+      "id": "local-server",
+      "name": "Local Server",
+      "host": "127.0.0.1",
+      "role": "primary",
+      "transport": "local",
+      "services": []
+    }
+  ]
+}

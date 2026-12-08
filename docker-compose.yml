@@ -1,0 +1,18 @@
+services:
+  black-ice:
+    build: .
+    container_name: black-ice
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    environment:
+      - BLACK_ICE_HOST=0.0.0.0
+      - BLACK_ICE_PORT=8787
+      - BLACK_ICE_MODE=shadow
+      - BLACK_ICE_ADMIN_PASSWORD=${BLACK_ICE_ADMIN_PASSWORD:-}
+      - DAILY_BUDGET_USD=${DAILY_BUDGET_USD:-2.0}
+    volumes:
+      - ./data:/app/data
+      - ./nodes.json:/app/nodes.json
+      # Mount your read-only SSH keys if you want L3 to inspect/patch remote nodes:
+      # - ~/.ssh:/root/.ssh:ro
