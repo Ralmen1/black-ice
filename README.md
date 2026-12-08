@@ -1,3 +1,5 @@
+**English** | [Русский](README.ru.md)
+
 # BLACK ICE
 
 Multi-agent autonomous SOC / DevOps orchestrator with independent AI oversight, HMAC-signed command approvals, write-only secret storage, and a universal zero-dependency log agent.
