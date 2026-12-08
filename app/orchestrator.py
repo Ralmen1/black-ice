@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -62,7 +63,8 @@ class Orchestrator:
         self.live_driver = OpenRouterDriver(settings)
         self._listeners: set[Callable[[dict[str, Any]], None]] = set()
         self._quiet_counter = 0
-        self._l3_cooldown: dict[tuple[str, str], float] = {}
+        self._open_incidents: dict[str, dict[str, Any]] = {}
+        self._incident_quiet_reset_sec = 300.0
         self._pipeline_lock = asyncio.Lock()
         self._retry_backoff_sec = 30
         self.secrets = EncryptedSecretsStore(
@@ -466,6 +468,34 @@ class Orchestrator:
             self._log_internal("INFO", f"[Аудит тихого окна L2] {text}")
             self._record_activity("L2", "diagnosis", "Аудит тихого окна L1", detail=text, status="ok")
 
+    @staticmethod
+    def _severity_rank(l1_p: dict[str, Any], logs: list[dict[str, Any]]) -> int:
+        ranks = {"noise": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+        r = ranks.get(str(l1_p.get("severity") or "medium").lower(), 2)
+        if any(str(l.get("level") or "").upper() in {"CRITICAL", "FATAL"} for l in logs):
+            r = max(r, 4)
+        return r
+
+    @staticmethod
+    def _build_incident_fingerprint(
+        logs: list[dict[str, Any]], l1_p: dict[str, Any], l2_p: dict[str, Any]
+    ) -> tuple[str, str]:
+        lead = next((l for l in logs if l.get("is_critical")), logs[0])
+        node_id = str(lead.get("node_id") or "unknown")
+        service = str(lead.get("service") or "system")
+        raw_sample = str(lead.get("redacted_line") or lead.get("raw_line") or "")
+        norm = re.sub(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b", " ", raw_sample.lower())
+        norm = re.sub(r"\b\d{2}:\d{2}:\d{2}\b", " ", norm)
+        norm = re.sub(r"\b[0-9a-f]{8,}\b", "<hex>", norm)
+        norm = re.sub(r"(?<!\.)\b\d{5,}\b(?!\.)", "<num>", norm)
+        norm = re.sub(r"\s+", " ", norm).strip()[:160]
+        if not norm:
+            norm = re.sub(r"\s+", " ", str(l2_p.get("root_cause") or l1_p.get("summary") or "")).lower().strip()[:120]
+        digest = hashlib.sha1(f"{node_id}|{service}|{norm}".encode("utf-8")).hexdigest()[:10]
+        fp_key = f"{node_id}:{service}:{digest}"
+        label = f"{node_id}/{service}: {norm[:90]}"
+        return fp_key, label
+
     def _run_pipeline_on_logs(self, logs: list[dict[str, Any]]) -> dict[str, Any]:
         log_ids = [l["id"] for l in logs]
 
@@ -550,19 +580,40 @@ class Orchestrator:
             self._log_internal("INFO", f"[L2 {l2_p.get('verdict', 'monitor')}] {l2_p.get('message', '')}")
             return {"processed": len(log_ids), "l2_verdict": l2_p.get("verdict")}
 
-        # 900s (15 min) per-(node_id, service) deduplication cooldown in live modes
-        # Cooldown is recorded ONLY after L3 succeeds, and never suppresses retries of an earlier failed attempt
-        ckey: tuple[str, str] | None = None
+        # Smart incident deduplication: fingerprint + quiet-reset (5m) + severity/volume escalation
+        # Recorded ONLY after L3 succeeds, and never suppresses retries of an earlier failed attempt
+        fp_key: str | None = None
+        fp_label = ""
+        sev_rank = self._severity_rank(l1_p, logs)
+        crit_count = sum(1 for l in logs if l.get("is_critical")) or len(logs)
         is_retry_batch = any(int(l.get("attempts") or 0) > 0 for l in logs)
         if self.get_mode() != "simulator" and raw_logs:
-            ckey = (str(raw_logs[0]["node_id"]), str(raw_logs[0]["service"]))
+            fp_key, fp_label = self._build_incident_fingerprint(logs, l1_p, l2_p)
             if not is_retry_batch:
                 now_ts = time.monotonic()
-                last_ts = self._l3_cooldown.get(ckey, 0.0)
-                if last_ts > 0.0 and (now_ts - last_ts) < 900.0:
-                    self.db.mark_logs_processed(log_ids, stage="cooldown")
-                    self._log_internal("INFO", f"[COOLDOWN 900s] Повторный сигнал по {ckey[0]}/{ckey[1]} подавлен без спама в чат и L3.")
-                    return {"processed": len(log_ids), "l3": "cooldown"}
+                existing = self._open_incidents.get(fp_key)
+                if existing is not None:
+                    quiet_elapsed = now_ts - float(existing["last_seen"])
+                    escalated_sev = sev_rank > int(existing["severity"])
+                    volume_spike = crit_count >= max(3, int(existing["batch_size"]) * 3)
+                    if quiet_elapsed < self._incident_quiet_reset_sec and not escalated_sev and not volume_spike:
+                        existing["last_seen"] = now_ts
+                        existing["suppressed_count"] = int(existing["suppressed_count"]) + 1
+                        cnt = existing["suppressed_count"]
+                        self.db.mark_logs_processed(log_ids, stage="dedup")
+                        self._log_internal(
+                            "INFO",
+                            f"[DEDUP #{cnt}] Повтор того же инцидента ({fp_label}) — L3 уже в курсе, без спама.",
+                        )
+                        self._record_activity(
+                            "L2",
+                            "dedup",
+                            f"Повтор инцидента #{cnt} (L3 уже в курсе)",
+                            detail=f"Сигнатура: {fp_label}\nПодавлен повторный вызов L3 (критичность и частота не выросли). Новые ошибки в этом сервисе пройдут сразу.",
+                            node_id=lead_node,
+                            status="dedup",
+                        )
+                        return {"processed": len(log_ids), "l3": "dedup", "suppressed_count": cnt}
 
         self.db.update_logs_stage(log_ids, stage="l2_done")
 
@@ -645,8 +696,16 @@ class Orchestrator:
 
         plan = l3_p.get("plan")
         if not plan or not plan.get("commands"):
-            if ckey is not None:
-                self._l3_cooldown[ckey] = time.monotonic()
+            if fp_key is not None:
+                now_done = time.monotonic()
+                self._open_incidents[fp_key] = {
+                    "first_seen": now_done,
+                    "last_seen": now_done,
+                    "severity": sev_rank,
+                    "batch_size": crit_count,
+                    "suppressed_count": 0,
+                    "label": fp_label,
+                }
             self.db.mark_logs_processed(log_ids, stage="done")
             l3_text = l3_p.get("message", "Диагностика завершена.")
             m = self.db.add_message("group", "L3", l3_text, recipient="group")
@@ -660,8 +719,16 @@ class Orchestrator:
                 log_ids, stage="overseer_retry", error="Overseer unavailable", base_backoff_sec=self._retry_backoff_sec
             )
             return {"processed": 0, **review_res}
-        if ckey is not None:
-            self._l3_cooldown[ckey] = time.monotonic()
+        if fp_key is not None:
+            now_done = time.monotonic()
+            self._open_incidents[fp_key] = {
+                "first_seen": now_done,
+                "last_seen": now_done,
+                "severity": sev_rank,
+                "batch_size": crit_count,
+                "suppressed_count": 0,
+                "label": fp_label,
+            }
         self.db.mark_logs_processed(log_ids, stage="done")
         return {"processed": len(log_ids), **review_res}
 

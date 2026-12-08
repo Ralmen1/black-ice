@@ -368,11 +368,31 @@ def test_l3_failure_retry_not_suppressed_by_cooldown(tmp_path: Path) -> None:
     assert l3_state["calls"] == 2
     assert db.fetch_unprocessed_logs(limit=10) == []
 
-    # 3) A brand-new duplicate incident for the same (node, service) IS deduplicated by cooldown
-    orch.ingest_logs("local-server", [{"service": "api", "level": "ERROR", "line": "CRITICAL api crash again"}])
+    # 3) A brand-new duplicate incident with the SAME signature IS deduplicated
+    orch.ingest_logs("local-server", [{"service": "api", "level": "ERROR", "line": "CRITICAL api crash"}])
     r3 = asyncio.run(orch.process_pending_logs())
-    assert r3["l3"] == "cooldown"
+    assert r3["l3"] == "dedup"
+    assert r3["suppressed_count"] == 1
     assert l3_state["calls"] == 2
+
+    # 4) A DIFFERENT error in the SAME service passes through to L3 immediately (no service-wide blind cooldown)
+    orch.ingest_logs("local-server", [{"service": "api", "level": "ERROR", "line": "CRITICAL sqlite database locked"}])
+    r4 = asyncio.run(orch.process_pending_logs())
+    assert r4["l3"] == "chat_only"
+    assert l3_state["calls"] == 3
+
+    # 5) Volume spike (3x+ errors) on the same signature breaks through dedup and wakes L3
+    orch.ingest_logs(
+        "local-server",
+        [
+            {"service": "api", "level": "ERROR", "line": "CRITICAL api crash"},
+            {"service": "api", "level": "ERROR", "line": "CRITICAL api crash"},
+            {"service": "api", "level": "ERROR", "line": "CRITICAL api crash"},
+        ],
+    )
+    r5 = asyncio.run(orch.process_pending_logs())
+    assert r5["l3"] == "chat_only"
+    assert l3_state["calls"] == 4
     db.close()
 
 
