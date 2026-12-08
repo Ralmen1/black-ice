@@ -4,12 +4,13 @@ services:
     container_name: black-ice
     restart: unless-stopped
     ports:
-      - "8787:8787"
+      # Bound to loopback by default. Set BLACK_ICE_BIND=0.0.0.0 only with a strong password or reverse proxy.
+      - "${BLACK_ICE_BIND:-127.0.0.1}:8787:8787"
     environment:
       - BLACK_ICE_HOST=0.0.0.0
       - BLACK_ICE_PORT=8787
       - BLACK_ICE_MODE=shadow
-      - BLACK_ICE_ADMIN_PASSWORD=${BLACK_ICE_ADMIN_PASSWORD:-}
+      - BLACK_ICE_ADMIN_PASSWORD=${BLACK_ICE_ADMIN_PASSWORD:?Set BLACK_ICE_ADMIN_PASSWORD in .env}
       - DAILY_BUDGET_USD=${DAILY_BUDGET_USD:-2.0}
     volumes:
       - ./data:/app/data

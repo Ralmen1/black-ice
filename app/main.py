@@ -84,6 +84,11 @@ class LoginBody(BaseModel):
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or Settings()
+    if not cfg.is_loopback_host and not cfg.admin_password and not cfg.allow_insecure_no_auth:
+        raise RuntimeError(
+            f"Refusing to start on non-loopback host '{cfg.host}' without BLACK_ICE_ADMIN_PASSWORD. "
+            "Set BLACK_ICE_ADMIN_PASSWORD or bind to 127.0.0.1."
+        )
     db = BlackIceDB(cfg.db_path)
     orch = Orchestrator(db, cfg)
     collector = LocalCollector(cfg)

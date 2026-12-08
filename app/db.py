@@ -94,6 +94,10 @@ class BlackIceDB:
                 redacted_line TEXT NOT NULL,
                 is_critical INTEGER NOT NULL DEFAULT 0,
                 processed INTEGER NOT NULL DEFAULT 0,
+                stage TEXT NOT NULL DEFAULT 'pending',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_retry_at TEXT NOT NULL DEFAULT '',
+                last_error TEXT NOT NULL DEFAULT '',
                 meta_json TEXT NOT NULL DEFAULT '{}',
                 created_at TEXT NOT NULL
             );
@@ -174,6 +178,26 @@ class BlackIceDB:
             """
         )
         self._conn.commit()
+        self._migrate_log_events()
+
+    def _migrate_log_events(self) -> None:
+        cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(log_events)").fetchall()
+        }
+        migrations = [
+            ("stage", "ALTER TABLE log_events ADD COLUMN stage TEXT NOT NULL DEFAULT 'pending'"),
+            ("attempts", "ALTER TABLE log_events ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0"),
+            ("next_retry_at", "ALTER TABLE log_events ADD COLUMN next_retry_at TEXT NOT NULL DEFAULT ''"),
+            ("last_error", "ALTER TABLE log_events ADD COLUMN last_error TEXT NOT NULL DEFAULT ''"),
+        ]
+        changed = False
+        for col, ddl in migrations:
+            if col not in cols:
+                self._conn.execute(ddl)
+                changed = True
+        if changed:
+            self._conn.commit()
 
     def _seed_agents(self) -> None:
         now = now_iso()
@@ -210,6 +234,19 @@ class BlackIceDB:
                 (key, value, now_iso()),
             )
             self._conn.commit()
+
+    def delete_setting(self, key: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM settings_kv WHERE k = ?", (key,))
+            self._conn.commit()
+
+    def get_settings_by_prefix(self, prefix: str) -> dict[str, str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT k, v FROM settings_kv WHERE k LIKE ?",
+                (f"{prefix}%",),
+            ).fetchall()
+            return {str(r["k"]): str(r["v"]) for r in rows}
 
     # ---------- Agents & Context ----------
     def get_agents(self) -> list[dict[str, Any]]:
@@ -396,28 +433,89 @@ class BlackIceDB:
         return ids
 
     def fetch_unprocessed_logs(self, limit: int = 200) -> list[dict[str, Any]]:
+        now = now_iso()
         with self._lock:
             rows = self._conn.execute(
                 """
                 SELECT * FROM log_events
                 WHERE processed = 0
+                  AND (next_retry_at = '' OR next_retry_at <= ?)
                 ORDER BY is_critical DESC, id ASC
                 LIMIT ?
                 """,
-                (limit,),
+                (now, limit),
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def mark_logs_processed(self, ids: list[int]) -> None:
+    def update_logs_stage(self, ids: list[int], stage: str, processed: int | None = None) -> None:
         if not ids:
             return
         placeholders = ",".join("?" for _ in ids)
         with self._lock:
-            self._conn.execute(
-                f"UPDATE log_events SET processed = 1 WHERE id IN ({placeholders})",
-                ids,
-            )
+            if processed is None:
+                self._conn.execute(
+                    f"UPDATE log_events SET stage = ?, last_error = '' WHERE id IN ({placeholders})",
+                    [stage, *ids],
+                )
+            else:
+                self._conn.execute(
+                    f"UPDATE log_events SET stage = ?, processed = ?, next_retry_at = '', last_error = '' WHERE id IN ({placeholders})",
+                    [stage, int(processed), *ids],
+                )
             self._conn.commit()
+
+    def mark_logs_retry(
+        self,
+        ids: list[int],
+        stage: str,
+        error: str,
+        max_attempts: int = 5,
+        base_backoff_sec: int = 30,
+    ) -> dict[str, int]:
+        if not ids:
+            return {"retried": 0, "failed": 0}
+        retried = 0
+        failed = 0
+        err_short = (error or "")[:500]
+        now_dt = now_ekb()
+        with self._lock:
+            for log_id in ids:
+                row = self._conn.execute(
+                    "SELECT attempts FROM log_events WHERE id = ?",
+                    (log_id,),
+                ).fetchone()
+                if not row:
+                    continue
+                attempts = int(row["attempts"]) + 1
+                if attempts >= max_attempts:
+                    self._conn.execute(
+                        """
+                        UPDATE log_events
+                        SET stage = 'failed', processed = 1, attempts = ?, next_retry_at = '', last_error = ?
+                        WHERE id = ?
+                        """,
+                        (attempts, err_short, log_id),
+                    )
+                    failed += 1
+                else:
+                    delay_sec = base_backoff_sec * (2 ** max(0, attempts - 1)) if base_backoff_sec > 0 else 0
+                    retry_at = (now_dt + timedelta(seconds=delay_sec)).isoformat(timespec="seconds") if delay_sec > 0 else ""
+                    self._conn.execute(
+                        """
+                        UPDATE log_events
+                        SET stage = ?, processed = 0, attempts = ?, next_retry_at = ?, last_error = ?
+                        WHERE id = ?
+                        """,
+                        (stage, attempts, retry_at, err_short, log_id),
+                    )
+                    retried += 1
+            self._conn.commit()
+        return {"retried": retried, "failed": failed}
+
+    def mark_logs_processed(self, ids: list[int], stage: str = "done") -> None:
+        if not ids:
+            return
+        self.update_logs_stage(ids, stage=stage, processed=1)
 
     def get_recent_logs(
         self,

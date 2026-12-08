@@ -73,10 +73,10 @@ DEFAULT_AGENTS: dict[str, AgentSpec] = {
         context_limit=200_000,
         price_in_per_m=0.020,
         price_out_per_m=0.200,
-        redacted_input=False,
+        redacted_input=True,
         prompt_file="prompts/l3.md",
         can_exec=True,
-        can_read_unredacted=True,
+        can_read_unredacted=False,
     ),
     "overseer": AgentSpec(
         agent_id="overseer",
@@ -102,8 +102,19 @@ class Settings:
     web_dir: Path = field(default_factory=lambda: BASE_DIR / "web")
     nodes_file: Path = field(default_factory=lambda: Path(os.environ.get("BLACK_ICE_NODES_FILE", str(BASE_DIR / "nodes.json"))))
 
-    host: str = field(default_factory=lambda: os.environ.get("BLACK_ICE_HOST", "0.0.0.0"))
+    host: str = field(default_factory=lambda: os.environ.get("BLACK_ICE_HOST", "127.0.0.1"))
     port: int = field(default_factory=lambda: int(os.environ.get("BLACK_ICE_PORT", "8787")))
+    allow_insecure_no_auth: bool = field(
+        default_factory=lambda: os.environ.get("BLACK_ICE_ALLOW_NO_AUTH", "").lower() in {"1", "true", "yes"}
+    )
+    redact_l3_logs: bool = field(
+        default_factory=lambda: os.environ.get("BLACK_ICE_REDACT_L3_LOGS", "true").lower() not in {"0", "false", "no"}
+    )
+    allow_raw_readonly_shell: bool = field(
+        default_factory=lambda: os.environ.get("BLACK_ICE_ALLOW_RAW_READONLY", "").lower() in {"1", "true", "yes"}
+    )
+    master_key: str = field(default_factory=lambda: os.environ.get("BLACK_ICE_MASTER_KEY", ""))
+    secrets_file: Path | None = None
 
     mode: str = field(default_factory=lambda: os.environ.get("BLACK_ICE_MODE", "shadow"))
     openrouter_api_key: str = field(default_factory=lambda: os.environ.get("OPENROUTER_API_KEY", ""))
@@ -120,6 +131,15 @@ class Settings:
     collector_interval_sec: int = field(default_factory=lambda: int(os.environ.get("COLLECTOR_INTERVAL_SEC", "20")))
     l1_interval_sec: int = field(default_factory=lambda: int(os.environ.get("L1_INTERVAL_SEC", "30")))
     l2_quiet_audit_cycles: int = field(default_factory=lambda: int(os.environ.get("L2_QUIET_AUDIT_CYCLES", "20")))
+
+    def __post_init__(self) -> None:
+        if self.secrets_file is None:
+            env_sf = os.environ.get("BLACK_ICE_SECRETS_FILE", "").strip()
+            self.secrets_file = Path(env_sf) if env_sf else (self.data_dir / "secrets.enc")
+
+    @property
+    def is_loopback_host(self) -> bool:
+        return (self.host or "").strip().lower() in {"127.0.0.1", "localhost", "::1"}
 
     @property
     def openrouter_enabled(self) -> bool:

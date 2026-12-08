@@ -15,6 +15,7 @@ from app.db import BlackIceDB, now_iso
 from app.executor import ActionExecutor
 from app.llm_router import LLMResult, OpenRouterDriver
 from app.redactor import redact_text
+from app.secrets_store import EncryptedSecretsStore
 from app.telegram_notifier import TelegramNotifier
 from config import DEFAULT_AGENTS, Settings
 
@@ -63,8 +64,13 @@ class Orchestrator:
         self._quiet_counter = 0
         self._l3_cooldown: dict[tuple[str, str], float] = {}
         self._pipeline_lock = asyncio.Lock()
+        self._retry_backoff_sec = 30
+        self.secrets = EncryptedSecretsStore(
+            settings.secrets_file or (settings.data_dir / "secrets.enc"),
+            master_key=settings.master_key,
+        )
 
-        # Load persisted write-only secrets & settings from DB
+        # Load persisted write-only secrets from encrypted store (migrating any legacy SQLite entries)
         self._load_persisted_secrets()
         if not self.db.get_setting("mode"):
             self.db.set_setting("mode", settings.mode if settings.mode in {"shadow", "active", "paused"} else "shadow")
@@ -86,27 +92,35 @@ class Orchestrator:
         return f"{s[:4]}...{s[-4:]}"
 
     def _load_persisted_secrets(self) -> None:
-        or_key = self.db.get_setting("secret:openrouter_api_key")
+        # One-time migration: move any legacy plaintext secret:* rows out of SQLite into encrypted store
+        legacy = self.db.get_settings_by_prefix("secret:")
+        for full_k, val in legacy.items():
+            short_k = full_k.split(":", 1)[1]
+            if self.secrets.get(short_k) is None:
+                self.secrets.set(short_k, val)
+            self.db.delete_setting(full_k)
+
+        or_key = self.secrets.get("openrouter_api_key")
         if or_key is not None:
             self.settings.openrouter_api_key = or_key
-        ing = self.db.get_setting("secret:ingest_token")
+        ing = self.secrets.get("ingest_token")
         if ing is not None:
             self.settings.ingest_token = ing
         elif not self.settings.ingest_token:
             generated = "bi_" + secrets.token_urlsafe(24)
-            self.db.set_setting("secret:ingest_token", generated)
+            self.secrets.set("ingest_token", generated)
             self.settings.ingest_token = generated
-        hmac_sec = self.db.get_setting("secret:hmac_secret")
+        hmac_sec = self.secrets.get("hmac_secret")
         if hmac_sec:
             self.settings.approval_hmac_secret = hmac_sec
         elif not self.settings.approval_hmac_secret:
             generated_h = secrets.token_hex(32)
-            self.db.set_setting("secret:hmac_secret", generated_h)
+            self.secrets.set("hmac_secret", generated_h)
             self.settings.approval_hmac_secret = generated_h
-        tg_tok = self.db.get_setting("secret:tg_bot_token")
+        tg_tok = self.secrets.get("tg_bot_token")
         if tg_tok is not None:
             self.settings.tg_bot_token = tg_tok
-        tg_chat = self.db.get_setting("secret:tg_admin_chat_id")
+        tg_chat = self.secrets.get("tg_admin_chat_id")
         if tg_chat is not None:
             self.settings.tg_admin_chat_id = tg_chat
 
@@ -120,32 +134,34 @@ class Orchestrator:
             "telegram_configured": bool(self.settings.tg_bot_token and self.settings.tg_admin_chat_id),
             "telegram_chat_id": self.settings.tg_admin_chat_id or "",
             "daily_budget_usd": float(self.settings.daily_budget_usd),
+            "secrets_encrypted": True,
+            "l3_logs_redacted": bool(self.settings.redact_l3_logs),
         }
 
     def set_openrouter_key(self, api_key: str) -> dict[str, Any]:
         val = (api_key or "").strip()
         if not val:
             raise ValueError("API key cannot be empty")
-        self.db.set_setting("secret:openrouter_api_key", val)
+        self.secrets.set("openrouter_api_key", val)
         self.settings.openrouter_api_key = val
-        self._log_internal("INFO", "OpenRouter API key saved (write-only).")
+        self._log_internal("INFO", "OpenRouter API key saved in encrypted store (write-only).")
         return self.get_secrets_status()
 
     def delete_openrouter_key(self) -> dict[str, Any]:
-        self.db.set_setting("secret:openrouter_api_key", "")
+        self.secrets.set("openrouter_api_key", "")
         self.settings.openrouter_api_key = ""
         self._log_internal("INFO", "OpenRouter API key removed.")
         return self.get_secrets_status()
 
     def set_ingest_token(self, custom_token: str | None = None) -> tuple[str, dict[str, Any]]:
         val = (custom_token or "").strip() or ("bi_" + secrets.token_urlsafe(24))
-        self.db.set_setting("secret:ingest_token", val)
+        self.secrets.set("ingest_token", val)
         self.settings.ingest_token = val
         self._log_internal("INFO", "Ingest token rotated (shown once).")
         return val, self.get_secrets_status()
 
     def delete_ingest_token(self) -> dict[str, Any]:
-        self.db.set_setting("secret:ingest_token", "")
+        self.secrets.set("ingest_token", "")
         self.settings.ingest_token = ""
         self._log_internal("INFO", "Ingest token removed (ingest endpoint disabled until set).")
         return self.get_secrets_status()
@@ -154,17 +170,17 @@ class Orchestrator:
         tok = (bot_token or "").strip()
         cid = (admin_chat_id or "").strip()
         if tok:
-            self.db.set_setting("secret:tg_bot_token", tok)
+            self.secrets.set("tg_bot_token", tok)
             self.settings.tg_bot_token = tok
         if cid:
-            self.db.set_setting("secret:tg_admin_chat_id", cid)
+            self.secrets.set("tg_admin_chat_id", cid)
             self.settings.tg_admin_chat_id = cid
-        self._log_internal("INFO", "Telegram credentials updated.")
+        self._log_internal("INFO", "Telegram credentials updated in encrypted store.")
         return self.get_secrets_status()
 
     def delete_telegram_secret(self) -> dict[str, Any]:
-        self.db.set_setting("secret:tg_bot_token", "")
-        self.db.set_setting("secret:tg_admin_chat_id", "")
+        self.secrets.set("tg_bot_token", "")
+        self.secrets.set("tg_admin_chat_id", "")
         self.settings.tg_bot_token = ""
         self.settings.tg_admin_chat_id = ""
         self._log_internal("INFO", "Telegram credentials removed.")
@@ -227,8 +243,8 @@ class Orchestrator:
         return item
 
     def _log_internal(self, level: str, text: str) -> None:
-        """Record internal Black ICE diagnostics in log_events without polluting AI group chat."""
-        self.db.insert_log_events(
+        """Record internal Black ICE diagnostics in log_events without polluting AI group chat or LLM queue."""
+        ids = self.db.insert_log_events(
             [
                 {
                     "node_id": "local-server",
@@ -242,6 +258,8 @@ class Orchestrator:
                 }
             ]
         )
+        if ids:
+            self.db.mark_logs_processed(ids, stage="internal")
         self.emit({"type": "logs_ingested", "count": 1, "critical": False})
 
     def set_mode(self, mode: str) -> str:
@@ -431,9 +449,9 @@ class Orchestrator:
             crit_logs = [l for l in logs if l["is_critical"]]
             if not crit_logs and not force_all:
                 # Quiet batching: keep noise light unless audit triggers
-                self.db.mark_logs_processed([l["id"] for l in logs])
+                self.db.mark_logs_processed([l["id"] for l in logs], stage="quiet_done")
                 self._quiet_counter += 1
-                if self._quiet_counter >= self.settings.quiet_audit_every_n:
+                if self._quiet_counter >= max(1, int(self.settings.l2_quiet_audit_cycles)):
                     self._quiet_counter = 0
                     await asyncio.to_thread(self._run_quiet_audit, logs)
                 return {"processed": len(logs), "quiet": True}
@@ -480,15 +498,19 @@ class Orchestrator:
         # Step 1: L1 (silent triage — never dumps raw log summaries into group chat)
         l1_res = self._invoke_agent("L1", {"kind": "logs", "logs": redacted_logs})
         if not l1_res:
-            return {"processed": 0, "halted": "paused"}
-        # Confirm batch only after L1 successfully produced a response
-        self.db.mark_logs_processed(log_ids)
+            if self.get_mode() != "paused":
+                self.db.mark_logs_retry(
+                    log_ids, stage="l1_retry", error="L1 unavailable", base_backoff_sec=self._retry_backoff_sec
+                )
+            return {"processed": 0, "halted": "l1_retry" if self.get_mode() != "paused" else "paused"}
         l1_p = l1_res.parsed
         if l1_p.get("action") == "silent" or l1_p.get("severity") == "noise":
+            self.db.mark_logs_processed(log_ids, stage="l1_noise")
             if l1_p.get("summary"):
                 self._record_activity("L1", "triage", "Разбор логов: шум", detail=str(l1_p.get("summary")), node_id=lead_node, status="noise")
             return {"processed": len(log_ids), "l1": "noise"}
 
+        self.db.update_logs_stage(log_ids, stage="l1_done")
         self._log_internal("INFO", f"[L1->{l1_p.get('to') or 'L2'}][{l1_p.get('severity', 'medium')}] {l1_p.get('summary', '')}")
         self._record_activity(
             "L1",
@@ -502,7 +524,11 @@ class Orchestrator:
         # Step 2: L2 (silent cross-service triage; speaks in group ONLY when escalating a new incident to L3)
         l2_res = self._invoke_agent("L2", {"kind": "logs", "l1_report": l1_p, "logs": redacted_logs})
         if not l2_res:
-            return {"processed": len(log_ids), "halted": "paused"}
+            if self.get_mode() != "paused":
+                self.db.mark_logs_retry(
+                    log_ids, stage="l2_retry", error="L2 unavailable", base_backoff_sec=self._retry_backoff_sec
+                )
+            return {"processed": 0, "halted": "l2_retry" if self.get_mode() != "paused" else "paused"}
         l2_p = l2_res.parsed
         l2_tools = [
             f"{t.get('name')}({t.get('node', '')}:{t.get('target', '')})"
@@ -520,6 +546,7 @@ class Orchestrator:
         )
 
         if l2_p.get("verdict") != "escalate_l3":
+            self.db.mark_logs_processed(log_ids, stage="l2_done")
             self._log_internal("INFO", f"[L2 {l2_p.get('verdict', 'monitor')}] {l2_p.get('message', '')}")
             return {"processed": len(log_ids), "l2_verdict": l2_p.get("verdict")}
 
@@ -529,9 +556,12 @@ class Orchestrator:
             now_ts = time.monotonic()
             last_ts = self._l3_cooldown.get(ckey, 0.0)
             if (now_ts - last_ts) < 900.0:
+                self.db.mark_logs_processed(log_ids, stage="cooldown")
                 self._log_internal("INFO", f"[COOLDOWN 900s] Повторный сигнал по {ckey[0]}/{ckey[1]} подавлен без спама в чат и L3.")
                 return {"processed": len(log_ids), "l3": "cooldown"}
             self._l3_cooldown[ckey] = now_ts
+
+        self.db.update_logs_stage(log_ids, stage="l2_done")
 
         # Publish concise L1 -> L2 dialogue to group chat only on real new L3 escalation
         l1_msg = self.db.add_message(
@@ -554,10 +584,15 @@ class Orchestrator:
         )
         self.emit({"type": "message", "message": l2_msg})
 
-        # Step 3: L3 (FULL UNREDACTED VISIBILITY)
-        l3_res = self._invoke_agent("L3", {"kind": "logs", "l2_report": l2_p, "raw_logs": raw_logs})
+        # Step 3: L3 (redacted by default for all external LLMs unless explicitly disabled)
+        l3_logs_payload = redacted_logs if self.settings.redact_l3_logs else raw_logs
+        l3_res = self._invoke_agent("L3", {"kind": "logs", "l2_report": l2_p, "logs": l3_logs_payload})
         if not l3_res:
-            return {"processed": len(log_ids), "halted": "paused"}
+            if self.get_mode() != "paused":
+                self.db.mark_logs_retry(
+                    log_ids, stage="l3_retry", error="L3 unavailable", base_backoff_sec=self._retry_backoff_sec
+                )
+            return {"processed": 0, "halted": "l3_retry" if self.get_mode() != "paused" else "paused"}
         l3_p = l3_res.parsed
 
         # Execute read_tools until L3 finishes (no hard step cap, only exact duplicate guard)
@@ -577,12 +612,13 @@ class Orchestrator:
                     seen_bg_tools.add(sig)
                     new_calls += 1
                     out = self._run_l3_read_tool(t)
-                    tool_outputs.append({"tool": t, "output": out})
+                    llm_out = redact_text(out) if self.settings.redact_l3_logs else out
+                    tool_outputs.append({"tool": t, "output": llm_out})
                     self._record_activity(
                         "L3",
                         "read_tool",
                         f"Инспекция: {t.get('name')} ({t.get('node', 'local-server')})",
-                        detail=out[:900],
+                        detail=llm_out[:900],
                         commands=[f"{t.get('name')} {t.get('target', '')}"],
                         node_id=str(t.get("node") or "local-server"),
                     )
@@ -597,18 +633,30 @@ class Orchestrator:
                 },
             )
             if not l3_res2:
-                return {"processed": len(log_ids), "halted": "paused"}
+                if self.get_mode() != "paused":
+                    self.db.mark_logs_retry(
+                        log_ids, stage="l3_retry", error="L3 follow-up unavailable", base_backoff_sec=self._retry_backoff_sec
+                    )
+                return {"processed": 0, "halted": "l3_retry" if self.get_mode() != "paused" else "paused"}
             l3_p = l3_res2.parsed
 
         plan = l3_p.get("plan")
         if not plan or not plan.get("commands"):
+            self.db.mark_logs_processed(log_ids, stage="done")
             l3_text = l3_p.get("message", "Диагностика завершена.")
             m = self.db.add_message("group", "L3", l3_text, recipient="group")
             self.emit({"type": "message", "message": m})
             self._record_activity("L3", "diagnosis", "Итог диагностики L3 (без команд)", detail=l3_text, status="ok")
             return {"processed": len(log_ids), "l3": "chat_only"}
 
-        return self._run_overseer_review_cycle(l3_p, raw_logs, redacted_logs)
+        review_res = self._run_overseer_review_cycle(l3_p, l3_logs_payload, redacted_logs)
+        if review_res.get("halted") and self.get_mode() != "paused":
+            self.db.mark_logs_retry(
+                log_ids, stage="overseer_retry", error="Overseer unavailable", base_backoff_sec=self._retry_backoff_sec
+            )
+            return {"processed": 0, **review_res}
+        self.db.mark_logs_processed(log_ids, stage="done")
+        return {"processed": len(log_ids), **review_res}
 
     def _run_overseer_review_cycle(
         self,
@@ -864,7 +912,7 @@ class Orchestrator:
                         "kind": "logs",
                         "overseer_feedback": ov.get("chat_message", ""),
                         "overseer_suggested_fix": str(ov.get("suggested_fix") or ""),
-                        "raw_logs": raw_logs,
+                        "logs": redacted_logs if self.settings.redact_l3_logs else raw_logs,
                         "instruction": "Сначала выполни нужные read_tools для закрытия замечаний Присмотрщика; затем верни обновлённый полный plan (с commands, verify, backup_decision) и read_tools=[]. Не отправляй пустой plan.",
                     },
                 )
@@ -888,12 +936,13 @@ class Orchestrator:
                                 seen_rev_tools.add(sig)
                                 new_calls += 1
                                 out = self._run_l3_read_tool(t)
-                                outs.append({"tool": t, "output": out})
+                                llm_out = redact_text(out) if self.settings.redact_l3_logs else out
+                                outs.append({"tool": t, "output": llm_out})
                                 self._record_activity(
                                     "L3",
                                     "read_tool",
                                     f"Допроверка L3 (REVISE): {t.get('name')} ({t.get('node', 'local-server')})",
-                                    detail=out[:1000],
+                                    detail=llm_out[:1000],
                                     commands=[f"{t.get('name')} {t.get('target', '')}"],
                                     node_id=str(t.get("node") or "local-server"),
                                 )
@@ -1003,7 +1052,8 @@ class Orchestrator:
                             seen_chat_tools.add(sig)
                             new_calls += 1
                             out = self._run_l3_read_tool(t)
-                            tool_outputs.append({"tool": t, "output": out})
+                            llm_out = redact_text(out) if self.settings.redact_l3_logs else out
+                            tool_outputs.append({"tool": t, "output": llm_out})
                             last_l3_evidence.append(
                                 f"[{t.get('name')} on {t.get('node', 'local-server')}: {t.get('target', '')}]\n{redact_text(out)[:600]}"
                             )
@@ -1011,7 +1061,7 @@ class Orchestrator:
                                 "L3",
                                 "read_tool",
                                 f"Инспекция: {t.get('name')} ({t.get('node', 'local-server')})",
-                                detail=out[:1000],
+                                detail=llm_out[:1000],
                                 commands=[f"{t.get('name')} {t.get('target', '')}"],
                                 node_id=str(t.get("node") or "local-server"),
                             )
@@ -1271,12 +1321,13 @@ class Orchestrator:
                         nc += 1
                         tools_ran_in_round += 1
                         out = self._run_l3_read_tool(t)
-                        outs.append({"tool": t, "output": out})
+                        llm_out = redact_text(out) if self.settings.redact_l3_logs else out
+                        outs.append({"tool": t, "output": llm_out})
                         self._record_activity(
                             "L3",
                             "read_tool",
                             f"Инспекция (раунд {rnd}): {t.get('name')} ({t.get('node', 'local-server')})",
-                            detail=out[:900],
+                            detail=llm_out[:900],
                             node_id=str(t.get("node") or "local-server"),
                         )
                 if nc == 0:

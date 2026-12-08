@@ -3,8 +3,10 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import re
 import shlex
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -12,39 +14,143 @@ from typing import Any
 from config import Settings
 
 
-_MUTATING_CMD_PATTERNS = re.compile(
-    r"(?:^|[;&|\n])\s*(?:sudo\s+)?(?:"
-    r"rm|mv|cp|chmod|chown|chgrp|ln|mkdir|rmdir|touch|truncate|dd|mkfs|mount|umount|"
-    r"kill|pkill|killall|reboot|shutdown|poweroff|halt|init|"
-    r"apt|apt-get|dpkg|yum|dnf|pacman|pip|pip3|npm|yarn|pnpm|"
-    r"useradd|userdel|usermod|passwd|chpasswd|adduser|deluser|"
-    r"iptables|ip6tables|nft|ufw|firewall-cmd|fail2ban-client\s+set|sysctl\s+-w|"
-    r"tee|install|patch|git\s+(?:push|reset|checkout|clean|commit|merge|rebase)|"
-    r"systemctl\s+(?:start|stop|restart|reload|enable|disable|mask|unmask|daemon-reload)|"
-    r"service\s+\S+\s+(?:start|stop|restart|reload)|"
-    r"pm2\s+(?:start|stop|restart|reload|delete|save|flush)|"
-    r"docker\s+(?:rm|rmi|stop|kill|restart|exec|run|up|down|prune)|"
-    r"sed\s+-i|perl\s+-i|python3?\s+-c|node\s+-e|bash\s+-c|sh\s+-c|eval\b"
-    r")\b",
-    re.IGNORECASE,
+_SERVICE_NAME_RE = re.compile(r"^[a-zA-Z0-9_.@-]{1,64}$")
+_FORBIDDEN_FILE_PATTERNS = re.compile(
+    r"(?i)(/etc/shadow|/etc/gshadow|\.ssh/|id_rsa|id_ed25519|\.env\b|secrets\.enc|\.secret\.key|\.pem$|\.key$)"
 )
-_SHELL_WRITE_REDIR = re.compile(r"(?:^|[^0-9])(?:>|>>)\s*(?!/dev/null\b)")
-_SQL_MUTATE = re.compile(r"\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|GRANT|REVOKE)\b", re.IGNORECASE)
+_ALLOWED_READ_PREFIXES = ("/var/log/", "/etc/nginx/", "/etc/systemd/system/", "/etc/caddy/", "/etc/haproxy/")
+
+_SHELL_META_RE = re.compile(r"[;&|`$><\n\r]")
+_ALLOWED_READONLY_BINARIES = frozenset(
+    {
+        "uptime",
+        "df",
+        "free",
+        "ss",
+        "ps",
+        "systemctl",
+        "journalctl",
+        "nginx",
+        "uname",
+        "hostname",
+        "date",
+    }
+)
+_SYSTEMCTL_RO_SUBCMDS = frozenset({"status", "is-active", "is-enabled", "list-units", "show"})
+
+STRUCTURED_DIAGNOSTIC_OPS = (
+    "uptime",
+    "disk_usage",
+    "memory_usage",
+    "listening_ports",
+    "process_list",
+    "service_status",
+    "journal_tail",
+    "nginx_test",
+    "file_tail",
+)
 
 
 def is_safe_readonly_cmd(cmd: str) -> bool:
+    """Strict allowlist check for a single non-shell readonly command (no pipes/chains/redirections)."""
     s = (cmd or "").strip()
-    if not s:
+    if not s or _SHELL_META_RE.search(s):
         return False
-    if "`" in s or "$(" in s:
+    try:
+        tokens = shlex.split(s)
+    except ValueError:
         return False
-    if _SHELL_WRITE_REDIR.search(s):
+    if not tokens:
         return False
-    if _MUTATING_CMD_PATTERNS.search(s):
+    binary = Path(tokens[0]).name.lower()
+    if binary not in _ALLOWED_READONLY_BINARIES:
         return False
-    if _SQL_MUTATE.search(s) and ("psql" in s.lower() or "sqlite3" in s.lower() or "mysql" in s.lower()):
+    if binary == "systemctl":
+        if len(tokens) < 2 or tokens[1] not in _SYSTEMCTL_RO_SUBCMDS:
+            return False
+    if binary == "nginx":
+        if len(tokens) != 2 or tokens[1] not in {"-t", "-T", "-v", "-V"}:
+            return False
+    return True
+
+
+def is_safe_read_path(path_str: str) -> bool:
+    p = (path_str or "").strip()
+    if not p or ".." in p.replace("\\", "/").split("/"):
+        return False
+    if _FORBIDDEN_FILE_PATTERNS.search(p.replace("\\", "/")):
         return False
     return True
+
+
+def build_diagnostic_argv(op: str, params: dict[str, Any] | None = None) -> tuple[list[str] | None, str | None]:
+    """Validate structured diagnostic operation and return (argv, error_message)."""
+    op_name = (op or "").strip().lower()
+    p = params or {}
+
+    if op_name == "uptime":
+        return ["uptime"], None
+    if op_name == "disk_usage":
+        return ["df", "-h"], None
+    if op_name == "memory_usage":
+        return ["free", "-m"], None
+    if op_name == "listening_ports":
+        return ["ss", "-tulnp"], None
+    if op_name == "process_list":
+        return ["ps", "aux", "--sort=-%mem"], None
+    if op_name == "nginx_test":
+        return ["nginx", "-t"], None
+    if op_name == "service_status":
+        svc = str(p.get("service") or "").strip()
+        if not _SERVICE_NAME_RE.match(svc):
+            return None, "Invalid service name (allowed: letters, digits, _, ., @, -)"
+        return ["systemctl", "is-active", svc], None
+    if op_name == "journal_tail":
+        svc = str(p.get("service") or "").strip()
+        if not _SERVICE_NAME_RE.match(svc):
+            return None, "Invalid service name (allowed: letters, digits, _, ., @, -)"
+        try:
+            lines = max(1, min(200, int(p.get("lines", 30))))
+        except (TypeError, ValueError):
+            lines = 30
+        return ["journalctl", "-u", svc, "-n", str(lines), "--no-pager"], None
+    if op_name == "file_tail":
+        fpath = str(p.get("path") or "").strip()
+        if not is_safe_read_path(fpath):
+            return None, "Forbidden or invalid file path"
+        norm = fpath.replace("\\", "/")
+        if norm.startswith("/") and not any(norm.startswith(pref) for pref in _ALLOWED_READ_PREFIXES):
+            return None, f"Path outside allowed read-only directories ({', '.join(_ALLOWED_READ_PREFIXES)})"
+        try:
+            lines = max(1, min(200, int(p.get("lines", 40))))
+        except (TypeError, ValueError):
+            lines = 40
+        return ["tail", "-n", str(lines), "--", fpath], None
+
+    return (
+        None,
+        f"Unsupported diagnostic op '{op_name}'. Allowed ops: {', '.join(STRUCTURED_DIAGNOSTIC_OPS)}",
+    )
+
+
+def _parse_diagnostic_request(tool: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Support both structured {op, params} and shorthand target='op[:arg1[:arg2]]'."""
+    if tool.get("op"):
+        return str(tool["op"]).strip().lower(), dict(tool.get("params") or {})
+    target = str(tool.get("target") or "").strip()
+    if not target:
+        return "", {}
+    parts = target.split(":")
+    op = parts[0].strip().lower()
+    if op in {"service_status", "journal_tail"} and len(parts) >= 2:
+        params: dict[str, Any] = {"service": parts[1].strip()}
+        if op == "journal_tail" and len(parts) >= 3:
+            params["lines"] = parts[2].strip()
+        return op, params
+    if op == "file_tail" and len(parts) >= 2:
+        params = {"path": ":".join(parts[1:]).strip()}
+        return op, params
+    return op, dict(tool.get("params") or {})
 
 
 class ActionExecutor:
@@ -85,6 +191,24 @@ class ActionExecutor:
             remote_cmd,
         ]
 
+    def _exec_argv_readonly(self, node: str, is_local: bool, node_cfg: dict[str, Any] | None, argv: list[str]) -> str:
+        """Execute a validated diagnostic argv without invoking a local shell."""
+        if is_local:
+            if argv[0] == "df" and os.name == "nt":
+                du = shutil.disk_usage(os.environ.get("SystemDrive", "C:") + "\\")
+                pct = round((du.used / max(du.total, 1)) * 100, 1)
+                return f"[{node} exit=0]\ndisk_used={du.used // (1024**3)}G disk_total={du.total // (1024**3)}G disk_pct={pct}%"
+            proc = subprocess.run(argv, shell=False, capture_output=True, text=True, errors="replace", timeout=20)
+            return f"[{node} exit={proc.returncode}]\n{(proc.stdout + proc.stderr).strip()[:4500]}"
+
+        if node_cfg:
+            remote_cmd = " ".join(shlex.quote(a) for a in argv)
+            ssh_args = self._build_ssh_cmd(node_cfg, remote_cmd)
+            if ssh_args:
+                proc = subprocess.run(ssh_args, shell=False, capture_output=True, text=True, errors="replace", timeout=25)
+                return f"[{node} exit={proc.returncode}]\n{(proc.stdout + proc.stderr).strip()[:4500]}"
+        return f"Node '{node}' has no SSH key configured in nodes.json. Use query_logs for ingested logs."
+
     def run_read_tool(self, tool: dict[str, Any], db: Any = None) -> str:
         name = str(tool.get("name") or "")
         node = str(tool.get("node") or "local-server")
@@ -92,50 +216,66 @@ class ActionExecutor:
         node_cfg = self._find_node(node)
         is_local = self._is_local_node(node, node_cfg)
 
-        def _exec_host(cmd: str) -> str:
-            if is_local:
-                proc = subprocess.run(["bash", "-lc", cmd], capture_output=True, text=True, errors="replace", timeout=20)
-                return f"[{node} exit={proc.returncode}]\n{(proc.stdout + proc.stderr).strip()[:4500]}"
-            if node_cfg:
-                ssh_args = self._build_ssh_cmd(node_cfg, cmd)
-                if ssh_args:
-                    proc = subprocess.run(ssh_args, capture_output=True, text=True, errors="replace", timeout=25)
-                    return f"[{node} exit={proc.returncode}]\n{(proc.stdout + proc.stderr).strip()[:4500]}"
-            return f"Node '{node}' has no SSH key configured in nodes.json. Use query_logs for ingested logs."
-
         try:
             if name == "query_logs" and db is not None:
                 logs = db.get_recent_logs(node_id=node if node not in {"", "all"} else "all", limit=250)
                 q = target.lower()
+                field = "redacted_line" if self.settings.redact_l3_logs else "raw_line"
                 matched = [
-                    f"[{l['created_at']}] {l['node_id']}/{l['service']} [{l['level']}] {l['raw_line']}"
+                    f"[{l['created_at']}] {l['node_id']}/{l['service']} [{l['level']}] {l[field]}"
                     for l in logs
-                    if not q or q in l["raw_line"].lower() or q in l["service"].lower()
+                    if not q or q in l[field].lower() or q in l["service"].lower()
                 ][:35]
                 return ("\n".join(matched))[:4500] if matched else f"No matching logs for node={node} query='{target}'"
 
             if name == "read_file":
+                if not is_safe_read_path(target):
+                    return "[BLOCKED_READONLY] Reading sensitive files or path traversal is forbidden."
                 if is_local:
                     p = Path(target)
                     if not p.exists() or not p.is_file():
                         return f"File not found: {target}"
                     return p.read_text(encoding="utf-8", errors="ignore")[:4500]
-                return _exec_host(f"head -c 4500 {shlex.quote(target)}")
+                return self._exec_argv_readonly(node, False, node_cfg, ["head", "-c", "4500", "--", target])
 
             if name == "service_status":
                 if not is_local and (not node_cfg or not node_cfg.get("ssh_key")) and db is not None:
                     ninfo = next((n for n in db.get_nodes() if n["node_id"] == node or n["host"] == node), None)
                     logs = db.get_recent_logs(node_id=(ninfo["node_id"] if ninfo else node), limit=20)
+                    field = "redacted_line" if self.settings.redact_l3_logs else "raw_line"
                     head = json.dumps(ninfo, ensure_ascii=False) if ninfo else f"No node record for {node}"
-                    tail = "\n".join(f"[{l['created_at']}] {l['service']} [{l['level']}] {l['raw_line']}" for l in logs[:15])
+                    tail = "\n".join(f"[{l['created_at']}] {l['service']} [{l['level']}] {l[field]}" for l in logs[:15])
                     return f"{head}\n--- RECENT LOGS ---\n{tail}"
-                q = shlex.quote(target)
-                return _exec_host(f"systemctl is-active {q} || true; journalctl -u {q} -n 25 --no-pager || true")
+                if not _SERVICE_NAME_RE.match(target):
+                    return "[BLOCKED_READONLY] Invalid service name."
+                st_out = self._exec_argv_readonly(node, is_local, node_cfg, ["systemctl", "is-active", target])
+                jr_out = self._exec_argv_readonly(node, is_local, node_cfg, ["journalctl", "-u", target, "-n", "25", "--no-pager"])
+                return f"{st_out}\n{jr_out}"[:4500]
 
             if name == "run_readonly":
+                op, params = _parse_diagnostic_request(tool)
+                if op in STRUCTURED_DIAGNOSTIC_OPS:
+                    argv, err = build_diagnostic_argv(op, params)
+                    if err or not argv:
+                        return f"[BLOCKED_READONLY] {err}"
+                    if op == "file_tail" and is_local:
+                        p = Path(str(params.get("path") or ""))
+                        if not p.exists() or not p.is_file():
+                            return f"File not found: {p}"
+                        nlines = max(1, min(200, int(params.get("lines", 40))))
+                        lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()[-nlines:]
+                        return ("\n".join(lines))[:4500]
+                    return self._exec_argv_readonly(node, is_local, node_cfg, argv)
+
+                if not self.settings.allow_raw_readonly_shell:
+                    return (
+                        "[BLOCKED_READONLY] Arbitrary shell commands are disabled in run_readonly. "
+                        f"Use structured diagnostic ops: {', '.join(STRUCTURED_DIAGNOSTIC_OPS)}"
+                    )
                 if not is_safe_readonly_cmd(target):
-                    return "[BLOCKED_READONLY] Mutating commands are forbidden in run_readonly. Use plan + Overseer APPROVE."
-                return _exec_host(target)
+                    return "[BLOCKED_READONLY] Command rejected by strict read-only allowlist."
+                argv = shlex.split(target)
+                return self._exec_argv_readonly(node, is_local, node_cfg, argv)
 
             return f"Unknown read_tool: {name}"
         except Exception as exc:
